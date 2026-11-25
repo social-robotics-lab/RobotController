@@ -1,24 +1,49 @@
 package main;
+
+import action.ActionDefinition;
+import action.ActionEngine;
+import action.ChannelCatalog;
+import action.LegacyIdleDefinition;
+import action.LegacyMotionAdapter;
+import java.io.Closeable;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Map;
+import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-
-import org.json.JSONObject;
-
-import servo.ServoConverter;
-import utils.AxisReader;
-import utils.IdleMotionPlayer;
-import utils.MotionPlayer;
-import utils.PosePlayer;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import utils.SpeechPlayer;
 import utils.StreamingAudioPlayer;
 
-public class TCPServer implements Runnable {
+public class TCPServer {
+	interface ListenerFactory {
+		ServerSocket open() throws IOException;
+	}
+
+	interface Wav {
+		void play(byte[] bytes) throws IOException;
+		void stop() throws IOException;
+	}
+
+	private static final Logger LOG = Logger.getLogger(TCPServer.class.getName());
+	private static final Wav SPEECH = new Wav() {
+		@Override public void play(byte[] bytes) throws IOException { SpeechPlayer.play(bytes); }
+		@Override public void stop() { SpeechPlayer.stop(); }
+	};
+
 	private static final String AUDIO_STREAM_COMMAND = "audio_stream_v1";
 	private static final int AUDIO_STREAM_QUEUE_CAPACITY = 25;
 	private static final long AUDIO_STREAM_OFFER_TIMEOUT_MS = 20L;
@@ -39,75 +64,310 @@ public class TCPServer implements Runnable {
 	private static final int ERROR_PROTOCOL = 0x02;
 	private static final int ERROR_AUDIO = 0x03;
 	private static final int ERROR_QUEUE_OVERFLOW = 0x04;
-
-	private final int port;
+	private final InetSocketAddress address;
+	private final ListenerFactory listenerFactory;
+	private final ActionEngine engine;
+	private final ChannelCatalog catalog;
+	private final LegacyMotionAdapter motion;
+	private final Wav wav;
 	private final StreamingAudioPlayer audioStreamingPlayer;
 
-	public TCPServer (int port) {
-		this(port, new StreamingAudioPlayer(
-				AUDIO_STREAM_QUEUE_CAPACITY,
-				AUDIO_STREAM_OFFER_TIMEOUT_MS,
-				AUDIO_STREAM_BARRIER_TIMEOUT_MS));
+	private final Object gate = new Object();
+	private final ExecutorService handlers = Executors.newCachedThreadPool();
+	private final Set<Socket> connections = new LinkedHashSet<>();
+	private ServerSocket listener;
+	private boolean serving;
+	private boolean stopping;
+	private boolean transportDetached;
+	private int directHandlers;
+
+	public TCPServer(int port) {
+		this(port, defaultAudio());
 	}
 
 	TCPServer(int port, StreamingAudioPlayer audioStreamingPlayer) {
+		this(new InetSocketAddress(port), ServerSocket::new, null, null, SPEECH, audioStreamingPlayer);
+	}
+
+	TCPServer(int port, ActionEngine engine, ChannelCatalog catalog) {
+		this(new InetSocketAddress(port), ServerSocket::new,
+				Objects.requireNonNull(engine, "engine"), Objects.requireNonNull(catalog, "catalog"),
+				SPEECH, defaultAudio());
+	}
+
+	TCPServer(InetSocketAddress address, ListenerFactory listenerFactory, ActionEngine engine,
+			ChannelCatalog catalog, Wav wav, StreamingAudioPlayer audioStreamingPlayer) {
+		if ((engine == null) != (catalog == null)) {
+			throw new IllegalArgumentException("Motion needs both an Engine and a channel catalog.");
+		}
+		this.address = Objects.requireNonNull(address, "address");
+		this.listenerFactory = Objects.requireNonNull(listenerFactory, "listenerFactory");
+		this.engine = engine;
+		this.catalog = catalog;
+		this.motion = catalog == null ? null : new LegacyMotionAdapter(catalog);
+		this.wav = Objects.requireNonNull(wav, "wav");
 		if (audioStreamingPlayer == null) {
 			throw new IllegalArgumentException("Audio streaming player must not be null.");
 		}
-		this.port = port;
 		this.audioStreamingPlayer = audioStreamingPlayer;
 	}
 
-	@Override
-	public void run() {
-		try (ServerSocket serverSocket = new ServerSocket(port)){
-			ExecutorService ex = Executors.newCachedThreadPool();
-			while (true) {
-				Socket socket = serverSocket.accept();
-				ex.execute(new RecvThread(socket));
+	private static StreamingAudioPlayer defaultAudio() {
+		return new StreamingAudioPlayer(AUDIO_STREAM_QUEUE_CAPACITY,
+				AUDIO_STREAM_OFFER_TIMEOUT_MS, AUDIO_STREAM_BARRIER_TIMEOUT_MS);
+	}
+
+	/** Runs on the application owner thread. The owner closes a published listener
+	 * on every exit, including failed bind and unexpected accept failure.
+	 */
+	void serve() throws IOException {
+		synchronized (gate) {
+			if (stopping) return;
+			if (serving) throw new IllegalStateException("TCP server already started");
+			serving = true;
+		}
+
+		ServerSocket bound = listenerFactory.open();
+		boolean published;
+		synchronized (gate) {
+			published = !stopping;
+			if (published) listener = bound;
+		}
+		if (!published) {
+			bound.close();
+			return;
+		}
+
+		try { bound.bind(address); }
+		catch (SocketException ex) {
+			if (!isStopping() || !bound.isClosed()) throw ex;
+			return;
+		}
+		while (!isStopping()) {
+			Socket socket;
+			try { socket = bound.accept(); }
+			catch (SocketException ex) {
+				if (!isStopping() || !bound.isClosed()) throw ex;
+				return;
 			}
-		} catch (IOException e) {
-			e.printStackTrace();
+			registerAccepted(socket);
 		}
 	}
 
-	void handleConnection(Socket connectionSocket)
-			throws IOException, InterruptedException {
-		try (InputStream is = connectionSocket.getInputStream();
-				OutputStream os = connectionSocket.getOutputStream()) {
-			ServerIO io = new ServerIO(is, os);
-			byte[] cmd_bytes = io.read();
-			String cmd = new String(cmd_bytes);
-			/* Only audio_stream_v1 keeps the connection open for more records. */
-			if (cmd.equals(AUDIO_STREAM_COMMAND)) {
-				handleAudioStream(io);
-			} else if (cmd.equals("play_wav")) {
-				byte[] wav_bytes = io.read();
-				SpeechPlayer.play(wav_bytes);
-			} else if (cmd.equals("stop_wav")) {
-				SpeechPlayer.stop();
-			} else if (cmd.equals("play_pose")) {
-				byte[] pose_bytes = io.read();
-				PosePlayer.play(pose_bytes);
-			} else if (cmd.equals("stop_pose")) {
-				PosePlayer.stop();
-			} else if (cmd.equals("play_motion")) {
-				byte[] motion_bytes = io.read();
-				MotionPlayer.play(motion_bytes);
-			} else if (cmd.equals("stop_motion")) {
-				MotionPlayer.stop();
-			} else if (cmd.equals("play_idle_motion")) {
-				byte[] idle_bytes = io.read();
-				IdleMotionPlayer.play(idle_bytes);
-			} else if (cmd.equals("stop_idle_motion")) {
-				IdleMotionPlayer.stop();
-			} else if (cmd.equals("read_axes")) {
-				Map<Byte, Short> map = AxisReader.read();
-				JSONObject obj = ServoConverter.mapToJson(map);
-				String text = obj.toString();
-				io.write(text.getBytes());
+	private void registerAccepted(Socket socket) throws IOException {
+		try {
+			synchronized (gate) {
+				if (!stopping) {
+					connections.add(socket);
+					handlers.execute(() -> serveAccepted(socket));
+					return;
+				}
+			}
+		} catch (RuntimeException | Error ex) {
+			try { socket.close(); }
+			catch (Exception closeFailure) { if (closeFailure != ex) ex.addSuppressed(closeFailure); }
+			if (socket.isClosed()) {
+				synchronized (gate) { connections.remove(socket); }
+			}
+			throw ex;
+		}
+		socket.close();
+	}
+
+	private void serveAccepted(Socket socket) {
+		try {
+			handleTracked(socket, false);
+		} catch (IOException | RuntimeException ex) {
+			report(ex);
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			report(ex);
+		}
+	}
+
+	/** Same admission/ownership rules for callers supplying a connected socket. */
+	void handleConnection(Socket socket) throws IOException, InterruptedException {
+		boolean admitted;
+		synchronized (gate) {
+			admitted = !stopping;
+			if (admitted) {
+				connections.add(socket);
+				directHandlers++;
 			}
 		}
+		if (admitted) handleTracked(socket, true);
+		else socket.close();
+	}
+
+	private void handleTracked(Socket socket, boolean direct) throws IOException, InterruptedException {
+		try (Socket owned = socket) {
+			if (!isStopping()) dispatch(owned);
+		} finally {
+			boolean closed = socket.isClosed();
+			synchronized (gate) {
+				// Keep a socket whose close failed available for shutdown cleanup.
+				if (closed) connections.remove(socket);
+				if (direct) directHandlers--;
+				gate.notifyAll();
+			}
+		}
+	}
+
+	private static void report(Exception failure) {
+		try { LOG.log(Level.WARNING, "TCP connection failed", failure); }
+		catch (RuntimeException ignored) {
+			// A diagnostic handler cannot change transport cleanup or the failure.
+		}
+	}
+
+	void stopAdmission() {
+		synchronized (gate) { stopping = true; }
+	}
+
+	private boolean isStopping() {
+		synchronized (gate) { return stopping; }
+	}
+
+	/** Close endpoints and stop task submission without joining anything. */
+	void closeTransport() throws IOException {
+		ServerSocket bound;
+		List<Socket> active;
+		synchronized (gate) {
+			if (!stopping) throw new IllegalStateException("Stop TCP admission before closing transport");
+			if (transportDetached) return;
+			transportDetached = true;
+			bound = listener;
+			listener = null;
+			active = new ArrayList<>(connections);
+		}
+		IOException failure = closeEndpoint(bound, null);
+		for (Socket socket : active) {
+			failure = closeEndpoint(socket, failure);
+			if (socket.isClosed()) {
+				synchronized (gate) { connections.remove(socket); }
+			}
+		}
+		try { handlers.shutdown(); }
+		catch (RuntimeException ex) { failure = remember(failure, new IOException("Cannot shut down TCP handlers", ex)); }
+		if (failure != null) throw failure;
+	}
+
+	private static IOException closeEndpoint(Closeable endpoint, IOException failure) {
+		if (endpoint != null) {
+			try { endpoint.close(); }
+			catch (IOException ex) { return remember(failure, ex); }
+			catch (RuntimeException ex) { return remember(failure, new IOException("Cannot close TCP endpoint", ex)); }
+		}
+		return failure;
+	}
+
+	private static IOException remember(IOException first, IOException next) {
+		if (first == null) return next;
+		if (first != next) first.addSuppressed(next);
+		return first;
+	}
+
+	void awaitHandlers() throws InterruptedException {
+		while (!handlers.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {
+			// No application timeout grants permission to leave handlers running.
+		}
+		synchronized (gate) {
+			while (directHandlers != 0) gate.wait();
+		}
+	}
+
+	private void dispatch(Socket socket) throws IOException, InterruptedException {
+		ServerIO io = new ServerIO(socket.getInputStream(), socket.getOutputStream());
+		byte[] command = io.read(Integer.MAX_VALUE);
+		if (command == null) return;
+		String cmd = new String(command);
+		if (AUDIO_STREAM_COMMAND.equals(cmd)) {
+			permitExternalIo();
+			handleAudioStream(io);
+			return;
+		}
+
+		try {
+			switch (cmd) {
+			case "play_wav":
+				byte[] wavBytes = requiredBody(io);
+				permitExternalIo();
+				wav.play(wavBytes);
+				break;
+			case "stop_wav":
+				permitExternalIo();
+				wav.stop();
+				break;
+			case "play_pose":
+				Optional<ActionDefinition> pose = requireMotion().parsePose(new String(requiredBody(io)));
+				enqueueMotion(() -> engine.submitLegacyPose(pose)).get();
+				break;
+			case "play_motion":
+				Optional<ActionDefinition> action = requireMotion().parseMotion(new String(requiredBody(io)));
+				enqueueMotion(() -> engine.submitLegacyMotion(action)).get();
+				break;
+			case "play_idle_motion":
+				LegacyIdleDefinition idle = requireMotion().parseIdle(new String(requiredBody(io)));
+				enqueueMotion(() -> engine.startLegacyIdle(idle)).get();
+				break;
+			case "stop_pose":
+				requireMotion();
+				enqueueMotion(() -> engine.stopLegacyPose(catalog)).get();
+				break;
+			case "stop_motion":
+				requireMotion();
+				enqueueMotion(engine::stopLegacyMotion).get();
+				break;
+			case "stop_idle_motion":
+				requireMotion();
+				enqueueMotion(engine::stopLegacyIdle).get();
+				break;
+			case "read_axes":
+				requireMotion();
+				String axes = enqueueMotion(() -> engine.readLegacyAxes(catalog)).get().toString();
+				io.write(axes.getBytes());
+				break;
+			default:
+				break;
+			}
+		} catch (ExecutionException ex) {
+			throw commandFailure(cmd, ex.getCause());
+		} catch (IOException | RuntimeException ex) {
+			throw commandFailure(cmd, ex);
+		}
+	}
+
+	private static IOException commandFailure(String command, Throwable cause) {
+		String code = cause instanceof ActionEngine.EngineException
+				? " (" + ((ActionEngine.EngineException) cause).getCode() + ")" : "";
+		return new IOException("Legacy command " + command + " failed" + code, cause);
+	}
+
+	private static byte[] requiredBody(ServerIO io) throws IOException {
+		byte[] bytes = io.read(Integer.MAX_VALUE);
+		if (bytes == null) throw new IOException("Missing legacy command body frame");
+		return bytes;
+	}
+
+	private LegacyMotionAdapter requireMotion() throws IOException {
+		if (motion == null) throw new IOException("Motion runtime is unavailable");
+		return motion;
+	}
+
+	/** Only already validated, nonblocking Engine enqueue operations enter here. */
+	<T> Future<T> enqueueMotion(Supplier<Future<T>> enqueue) throws IOException {
+		synchronized (gate) {
+			checkAdmission();
+			return enqueue.get();
+		}
+	}
+
+	private void permitExternalIo() throws IOException {
+		synchronized (gate) { checkAdmission(); }
+	}
+
+	private void checkAdmission() throws IOException {
+		if (stopping) throw new IOException("TCP admission is closed");
 	}
 
 	private void handleAudioStream(ServerIO io)
@@ -142,6 +402,7 @@ public class TCPServer implements Runnable {
 					if (streaming) {
 						throw new ProtocolFailure("START received while streaming.");
 					}
+					permitExternalIo();
 					startAudio(connection);
 					sendStatus(io, STATUS_STARTED);
 					streaming = true;
@@ -272,29 +533,6 @@ public class TCPServer implements Runnable {
 
 		private AudioFailure(String message, Throwable cause) {
 			super(message, cause);
-		}
-	}
-
-	private class RecvThread implements Runnable {
-		private Socket socket;
-
-		public RecvThread(Socket socket) {
-			this.socket = socket;
-		}
-
-		@Override
-		public void run() {
-			try {
-				handleConnection(socket);
-			} catch (IOException e) {
-				e.printStackTrace();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			} finally {
-				try {
-					socket.close();
-				} catch (IOException e) {}
-			}
 		}
 	}
 }
