@@ -2,6 +2,10 @@ package main;
 
 import action.ActionDefinition;
 import action.ActionEngine;
+import action.ActionEngine.Code;
+import action.ActionParser;
+import action.ActionValidationException;
+import action.CancelActionParser;
 import action.ChannelCatalog;
 import action.LegacyIdleDefinition;
 import action.LegacyMotionAdapter;
@@ -11,12 +15,15 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.json.JSONObject;
 import utils.SpeechPlayer;
 import utils.StreamingAudioPlayer;
 
@@ -44,6 +52,9 @@ public class TCPServer {
 		@Override public void stop() { SpeechPlayer.stop(); }
 	};
 
+	private static final int MAX_COMMAND_BYTES = 64;
+	private static final byte[] PLAY_ACTION = "play_action_v2".getBytes(StandardCharsets.US_ASCII);
+	private static final byte[] CANCEL_ACTION = "cancel_action_v2".getBytes(StandardCharsets.US_ASCII);
 	private static final String AUDIO_STREAM_COMMAND = "audio_stream_v1";
 	private static final int AUDIO_STREAM_QUEUE_CAPACITY = 25;
 	private static final long AUDIO_STREAM_OFFER_TIMEOUT_MS = 20L;
@@ -69,6 +80,7 @@ public class TCPServer {
 	private final ActionEngine engine;
 	private final ChannelCatalog catalog;
 	private final LegacyMotionAdapter motion;
+	private final ActionParser actionParser;
 	private final Wav wav;
 	private final StreamingAudioPlayer audioStreamingPlayer;
 
@@ -105,6 +117,7 @@ public class TCPServer {
 		this.engine = engine;
 		this.catalog = catalog;
 		this.motion = catalog == null ? null : new LegacyMotionAdapter(catalog);
+		this.actionParser = catalog == null ? null : ActionParser.forCatalog(catalog);
 		this.wav = Objects.requireNonNull(wav, "wav");
 		if (audioStreamingPlayer == null) {
 			throw new IllegalArgumentException("Audio streaming player must not be null.");
@@ -278,8 +291,16 @@ public class TCPServer {
 
 	private void dispatch(Socket socket) throws IOException, InterruptedException {
 		ServerIO io = new ServerIO(socket.getInputStream(), socket.getOutputStream());
-		byte[] command = io.read(Integer.MAX_VALUE);
+		byte[] command = io.read(MAX_COMMAND_BYTES);
 		if (command == null) return;
+		if (Arrays.equals(command, PLAY_ACTION)) {
+			handleAction(io, true);
+			return;
+		}
+		if (Arrays.equals(command, CANCEL_ACTION)) {
+			handleAction(io, false);
+			return;
+		}
 		String cmd = new String(command);
 		if (AUDIO_STREAM_COMMAND.equals(cmd)) {
 			permitExternalIo();
@@ -337,6 +358,71 @@ public class TCPServer {
 		}
 	}
 
+	private void handleAction(ServerIO io, boolean play) throws IOException, InterruptedException {
+		JSONObject response;
+		try {
+			response = actionResponse(io, play);
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			throw ex;
+		}
+		// Admission is already decided. A failed write cannot change it or trigger a second reply.
+		io.write(response.toString().getBytes(StandardCharsets.UTF_8));
+	}
+
+	private JSONObject actionResponse(ServerIO io, boolean play) throws IOException, InterruptedException {
+		try {
+			byte[] body = io.read(play ? ActionParser.MAX_JSON_BYTES : CancelActionParser.MAX_JSON_BYTES);
+			if (body == null || body.length == 0) return actionError(Code.INVALID_REQUEST);
+			if (engine == null) return actionError(Code.ENGINE_UNAVAILABLE);
+			if (play) {
+				ActionDefinition definition = actionParser.parse(body);
+				ActionEngine.Accepted accepted = enqueueMotion(() -> engine.submit(definition)).get();
+				return actionResult("accepted", accepted.actionId);
+			}
+			UUID id = CancelActionParser.parse(body);
+			boolean cancelled = enqueueMotion(() -> engine.cancel(id)).get();
+			return actionResult(cancelled ? "cancelled" : "no_op", id);
+		} catch (ServerIO.FrameException ex) {
+			return actionError(ex.reason() == ServerIO.FrameError.LIMIT_EXCEEDED
+					? Code.RESOURCE_LIMIT : Code.INVALID_REQUEST);
+		} catch (ActionValidationException ex) {
+			return actionError(ex.getCode() == ActionValidationException.Code.RESOURCE_LIMIT
+					? Code.RESOURCE_LIMIT : Code.INVALID_REQUEST);
+		} catch (AdmissionClosedException ex) {
+			return actionError(Code.ENGINE_UNAVAILABLE);
+		} catch (ExecutionException ex) {
+			Throwable cause = ex.getCause();
+			if (cause instanceof Error) throw (Error) cause;
+			if (cause instanceof ActionEngine.EngineException) {
+				return actionError(((ActionEngine.EngineException) cause).getCode());
+			}
+			report(ex);
+			return actionError(Code.INTERNAL_ERROR);
+		} catch (ActionEngine.EngineException ex) {
+			return actionError(ex.getCode());
+		} catch (RuntimeException ex) {
+			report(ex);
+			return actionError(Code.INTERNAL_ERROR);
+		}
+	}
+
+	private static JSONObject actionResult(String status, UUID id) {
+		return new JSONObject().put("Status", status).put("ActionId", id.toString());
+	}
+
+	private static JSONObject actionError(Code code) {
+		String message;
+		switch (code) {
+		case INVALID_REQUEST: message = "Invalid action request frame, JSON, or value."; break;
+		case RESOURCE_LIMIT: message = "Action request exceeds a size, time, or capacity limit."; break;
+		case ENGINE_UNAVAILABLE: message = "Action engine is unavailable."; break;
+		case INTERNAL_ERROR: message = "Internal action request failure."; break;
+		default: throw new AssertionError(code);
+		}
+		return new JSONObject().put("Status", "error").put("Code", code.name()).put("Message", message);
+	}
+
 	private static IOException commandFailure(String command, Throwable cause) {
 		String code = cause instanceof ActionEngine.EngineException
 				? " (" + ((ActionEngine.EngineException) cause).getCode() + ")" : "";
@@ -366,8 +452,14 @@ public class TCPServer {
 		synchronized (gate) { checkAdmission(); }
 	}
 
-	private void checkAdmission() throws IOException {
-		if (stopping) throw new IOException("TCP admission is closed");
+	private void checkAdmission() throws AdmissionClosedException {
+		if (stopping) throw new AdmissionClosedException();
+	}
+
+	private static final class AdmissionClosedException extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		AdmissionClosedException() { super("TCP admission is closed"); }
 	}
 
 	private void handleAudioStream(ServerIO io)

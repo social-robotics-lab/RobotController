@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,7 +41,7 @@ public final class LegacyTcpIntegrationTest {
     public static void main(String[] args) throws Exception {
         Logger.getLogger(TCPServer.class.getName()).setLevel(Level.OFF);
         Logger.getLogger(ActionEngine.class.getName()).setLevel(Level.OFF);
-        CHECK.group("WAV bytes, stop, zero-length body, unknown and future commands", LegacyTcpIntegrationTest::wavAndUnknown);
+        CHECK.group("WAV bytes, stop, zero-length body, Action v2 dispatch and unknown commands", LegacyTcpIntegrationTest::wavAndUnknown);
         CHECK.group("all nine commands through the TCP runtime; Sota, CommU and Dog motion/axis paths",
             LegacyTcpIntegrationTest::robotMotions);
         CHECK.group("validation/resource rejections preserve existing ownership and add no reply",
@@ -79,9 +80,21 @@ public final class LegacyTcpIntegrationTest {
             CHECK.eq(0, f.wav.played().length);
             send(f, "stop_wav", null);
             CHECK.eq(1, f.wav.stops.get());
-            send(f, "play_action_v2", null);
-            send(f, "cancel_action_v2", null);
+            for (String command : new String[] {"play_action_v2", "cancel_action_v2"}) {
+                try (Client client = f.listener.connect()) {
+                    client.frame(command);
+                    client.socket.shutdownOutput();
+                    JSONObject ack = new JSONObject(new String(client.response(), StandardCharsets.UTF_8));
+                    CHECK.eq("error", ack.getString("Status"));
+                    CHECK.eq("INVALID_REQUEST", ack.getString("Code"));
+                    client.eof(CHECK);
+                }
+            }
+            send(f, "play_action_v3", null);
             send(f, String.join("", Collections.nCopies(3, "abcdefghijklmnopqrstuvwxyz")), null);
+            Throwable oversized = log.next();
+            CHECK.yes(oversized instanceof ServerIO.FrameException);
+            CHECK.eq(ServerIO.FrameError.LIMIT_EXCEEDED, ((ServerIO.FrameException) oversized).reason());
             CHECK.eq(0, settle(f.engine()).actions.size());
             CHECK.eq(0, f.device.reads.get());
             CHECK.eq(0, f.wav.plays.size());

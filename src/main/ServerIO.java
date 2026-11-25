@@ -25,7 +25,7 @@ public class ServerIO {
 	}
 
 	/**
-	 * Reads one bounded frame for audio_stream_v1. A clean EOF before the
+	 * Reads one bounded frame. A clean EOF before the
 	 * header returns null; a truncated, negative, or oversized frame fails
 	 * before an unsafe allocation can occur. Legacy read() is unchanged.
 	 */
@@ -42,10 +42,10 @@ public class ServerIO {
 		readExact(header, 1, 3, "frame header");
 		int size = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN).getInt();
 		if (size < 0) {
-			throw new FrameException("Negative frame length: " + size + ".");
+			throw new FrameException(FrameError.INVALID, "Negative frame length: " + size + ".");
 		}
 		if (size > maxBytes) {
-			throw new FrameException(
+			throw new FrameException(FrameError.LIMIT_EXCEEDED,
 					"Frame length " + size + " exceeds maximum " + maxBytes + ".");
 		}
 		if (size == 0) {
@@ -88,12 +88,12 @@ public class ServerIO {
 		while (read < length) {
 			int count = is.read(data, offset + read, length - read);
 			if (count < 0) {
-				throw new FrameException("Truncated " + part + ".");
+				throw new FrameException(FrameError.INVALID, "Truncated " + part + ".");
 			}
 			if (count == 0) {
 				int value = is.read();
 				if (value < 0) {
-					throw new FrameException("Truncated " + part + ".");
+					throw new FrameException(FrameError.INVALID, "Truncated " + part + ".");
 				}
 				data[offset + read] = (byte) value;
 				read++;
@@ -103,12 +103,18 @@ public class ServerIO {
 		}
 	}
 
+	enum FrameError { INVALID, LIMIT_EXCEEDED }
+
 	static final class FrameException extends IOException {
 		private static final long serialVersionUID = 1L;
+		private final FrameError reason;
 
-		private FrameException(String message) {
+		private FrameException(FrameError reason, String message) {
 			super(message);
+			this.reason = reason;
 		}
+
+		FrameError reason() { return reason; }
 	}
 
 

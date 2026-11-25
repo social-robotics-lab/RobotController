@@ -1,17 +1,12 @@
 package action;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** Pure play_action_v2 payload parser. No registration, TCP, clock or hardware.
- * The byte[] entry point enforces the boundary even before P5 framing exists.
- * Cancellation/framing/engine quotas remain the responsibility of later phases.
+/** Pure play_action_v2 payload parser. The byte entry point enforces the
+ * payload limit independently of the transport.
  */
 public final class ActionParser {
     public static final int MAX_JSON_BYTES = 65536;
@@ -23,19 +18,19 @@ public final class ActionParser {
     private final ChannelCatalog catalog;
 
     public ActionParser(ChannelCatalog.RobotType robotType) {
-        catalog = new ChannelCatalog(Objects.requireNonNull(robotType, "robotType"));
+        this(new ChannelCatalog(robotType));
     }
+
+    private ActionParser(ChannelCatalog catalog) {
+        this.catalog = Objects.requireNonNull(catalog, "catalog");
+    }
+
+    public static ActionParser forCatalog(ChannelCatalog catalog) {
+        return new ActionParser(catalog);
+    }
+
     public ActionDefinition parse(byte[] utf8) {
-        if (utf8 == null) throw invalid("Missing JSON body");
-        if (utf8.length > MAX_JSON_BYTES) throw limit("JSON body exceeds byte limit");
-        String text;
-        try {
-            text = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(utf8)).toString();
-        } catch (CharacterCodingException ex) { throw invalid("Invalid UTF-8"); }
-        Map<?, ?> root = object(StrictJson.parse(text), "Action");
+        Map<?, ?> root = object(StrictJson.parseUtf8(utf8, MAX_JSON_BYTES), "Action");
         for (Object key : root.keySet()) {
             if (!"ServoTracks".equals(key) && !"LedTracks".equals(key)) throw invalid("Unknown Action field: " + key);
         }

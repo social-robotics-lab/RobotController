@@ -1,5 +1,9 @@
 package action;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -8,12 +12,25 @@ import java.util.Map;
 /** Bounded, strict JSON reader for the integer-only Action schema.
  * Object keys are decoded before duplicate detection. Only JSON whitespace is
  * accepted. No comments, coercion, fractional/exponent numbers or trailing data.
- * Container depth counts the root object as one. UTF-8 is checked by the caller.
+ * Container depth counts the root object as one.
  */
 final class StrictJson {
     private final String text;
     private int position;
     private StrictJson(String text) { this.text = text; }
+
+    static Object parseUtf8(byte[] utf8, int maxBytes) {
+        if (utf8 == null) throw ActionParser.invalid("Missing JSON body");
+        if (utf8.length > maxBytes) throw ActionParser.limit("JSON body exceeds byte limit");
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(utf8)).toString();
+        } catch (CharacterCodingException ex) { throw ActionParser.invalid("Invalid UTF-8"); }
+        return parse(text);
+    }
 
     static Object parse(String text) {
         StrictJson reader = new StrictJson(text);
