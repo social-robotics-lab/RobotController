@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.UUID;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.concurrent.Future;
@@ -78,8 +80,10 @@ public final class ActionEngine implements AutoCloseable {
         public final int eventCount;
         public final int historyCount;
         public final Map<UUID, ActionView> actions;
+        final UUID latestLegacyMotionId;
         private Snapshot(long now, PriorityQueue<Event> events, Map<UUID, Run> active,
-                Map<UUID, Run> history) {
+                Map<UUID, Run> history, UUID latestLegacyMotionId) {
+            this.latestLegacyMotionId = latestLegacyMotionId;
             nowNanos = now; eventCount = events.size(); historyCount = history.size();
             nextEventNanos = events.isEmpty() ? null : events.peek().due;
             Map<UUID, ActionView> copy = new LinkedHashMap<UUID, ActionView>();
@@ -204,6 +208,7 @@ public final class ActionEngine implements AutoCloseable {
     private long lastNow;
     private long eventOrder;
     private long acceptanceOrder;
+    private UUID latestLegacyMotionId;
     private boolean preferRequest;
 
     public ActionEngine(MotionBackend backend, MonotonicClock clock) {
@@ -215,15 +220,37 @@ public final class ActionEngine implements AutoCloseable {
         worker.setDaemon(true);
         worker.start();
     }
-    public Future<Accepted> submit(final ActionDefinition definition) {
+    public Future<Accepted> submit(ActionDefinition definition) {
+        return submitDefinition(definition, false, Function.identity());
+    }
+
+    /** Internal admission for the legacy adapter. An empty definition has no Action ID. */
+    public Future<Optional<Accepted>> submitLegacyPose(Optional<ActionDefinition> definition) {
+        return submitLegacy(definition, false);
+    }
+
+    public Future<Optional<Accepted>> submitLegacyMotion(Optional<ActionDefinition> definition) {
+        return submitLegacy(definition, true);
+    }
+
+    private Future<Optional<Accepted>> submitLegacy(Optional<ActionDefinition> definition, boolean legacyMotion) {
+        Objects.requireNonNull(definition, "definition");
+        if (definition.isPresent()) return submitDefinition(definition.get(), legacyMotion, Optional::of);
+        return enqueue(new Request<Optional<Accepted>>() {
+            @Override Optional<Accepted> execute() { return Optional.empty(); }
+        });
+    }
+
+    private <T> Future<T> submitDefinition(ActionDefinition definition, boolean legacyMotion,
+            Function<Accepted, T> receipt) {
         Objects.requireNonNull(definition, "definition");
         if ((long) definition.getStepCount() + definition.getTracks().size() > MAX_EVENTS) {
-            Result<Accepted> rejected = new Result<Accepted>();
+            Result<T> rejected = new Result<T>();
             rejected.completeExceptionally(error(Code.RESOURCE_LIMIT, "Definition exceeds event capacity"));
             return rejected;
         }
-        return enqueue(new Request<Accepted>() {
-            @Override Accepted execute() { return accept(definition, this); }
+        return enqueue(new Request<T>() {
+            @Override T execute() { return accept(definition, legacyMotion, this, receipt); }
         });
     }
     public Future<Boolean> cancel(final UUID actionId) {
@@ -300,7 +327,8 @@ public final class ActionEngine implements AutoCloseable {
     private static long at(long start, long offsetMsec) {
         return Math.addExact(start, Math.multiplyExact(offsetMsec, NANOS_PER_MSEC));
     }
-    private Accepted accept(ActionDefinition definition, Request<Accepted> request) {
+    private <T> T accept(ActionDefinition definition, boolean legacyMotion, Request<T> request,
+            Function<Accepted, T> receipt) {
         Set<Track> replaced = new LinkedHashSet<Track>();
         for (TrackDefinition track : definition.getTracks()) {
             Track old = channels.get(track.getChannel());
@@ -340,10 +368,12 @@ public final class ActionEngine implements AutoCloseable {
                 prepared.add(track.completion);
             }
         } catch (ArithmeticException ex) { throw error(Code.RESOURCE_LIMIT, "Schedule time/order overflow"); }
+        T result;
         synchronized (gate) {
             if (!accepting) throw error(Code.ENGINE_UNAVAILABLE, "Engine stopped before commit");
             start = now();
             if (maxOffset > Long.MAX_VALUE - start) throw error(Code.RESOURCE_LIMIT, "Absolute schedule overflow");
+            result = receipt.apply(new Accepted(run.id, start, order));
             // Acceptance linearization: timestamp plus the complete ownership update.
             // No other request/event/backend operation can observe the transaction.
             run.start = start;
@@ -357,10 +387,11 @@ public final class ActionEngine implements AutoCloseable {
             events.addAll(prepared);
             eventOrder = nextOrder;
             acceptanceOrder = order;
-            request.commit(new Accepted(run.id, start, order));
+            if (legacyMotion) latestLegacyMotionId = run.id;
+            request.commit(result);
         }
         audit(Level.FINE, "accepted action=" + run.id + " start=" + start + " order=" + order);
-        return new Accepted(run.id, start, order);
+        return result;
     }
     private boolean valid(Track track) {
         return track.state == TrackState.ACTIVE && channels.get(track.definition.getChannel()) == track;
@@ -446,7 +477,7 @@ public final class ActionEngine implements AutoCloseable {
         if (history.isEmpty()) return Long.MAX_VALUE;
         return HISTORY_NANOS - (time - history.values().iterator().next().finished);
     }
-    private Snapshot view() { return new Snapshot(now(), events, active, history); }
+    private Snapshot view() { return new Snapshot(now(), events, active, history, latestLegacyMotionId); }
     private <T> void execute(Request<T> request) {
         try {
             synchronized (gate) {

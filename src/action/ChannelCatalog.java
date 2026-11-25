@@ -110,7 +110,13 @@ public final class ChannelCatalog {
         if (value < channel.min || value > channel.max) {
             throw ActionParser.invalid("Value out of range for " + name);
         }
-        return convert(kind, new JSONObject().put(name, value)).get((byte) channel.id.getId());
+        return toLegacyRaw(channel, value);
+    }
+
+    /** Convert a validated legacy integer using the existing converter's clamp. */
+    short toLegacyRaw(Channel channel, int value) {
+        return convert(channel.id.getKind(), new JSONObject().put(channel.name, value))
+            .get((byte) channel.id.getId());
     }
     private Map<Byte, Short> convert(ChannelId.Kind kind, JSONObject json) {
         if (kind == ChannelId.Kind.SERVO) {
