@@ -27,6 +27,7 @@ import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.concurrent.Future;
 import java.util.logging.Logger;
+import org.json.JSONObject;
 
 /** Single-worker Action runtime. All mutable Run/event/backend state is worker-owned.
  * The gate protects only request publication, stop and wait/wakeup, never backend I/O.
@@ -81,9 +82,13 @@ public final class ActionEngine implements AutoCloseable {
         public final int historyCount;
         public final Map<UUID, ActionView> actions;
         final UUID latestLegacyMotionId;
+        final Long nextIdleNanos;
+        final Integer nextIdlePose;
         private Snapshot(long now, PriorityQueue<Event> events, Map<UUID, Run> active,
-                Map<UUID, Run> history, UUID latestLegacyMotionId) {
+                Map<UUID, Run> history, UUID latestLegacyMotionId, Idle idle) {
             this.latestLegacyMotionId = latestLegacyMotionId;
+            nextIdleNanos = idle == null ? null : idle.next.due;
+            nextIdlePose = idle == null ? null : idle.index;
             nowNanos = now; eventCount = events.size(); historyCount = history.size();
             nextEventNanos = events.isEmpty() ? null : events.peek().due;
             Map<UUID, ActionView> copy = new LinkedHashMap<UUID, ActionView>();
@@ -96,11 +101,15 @@ public final class ActionEngine implements AutoCloseable {
         final UUID id = UUID.randomUUID();
         long start;
         final long acceptanceOrder;
+        final boolean legacyIdle;
         final List<Track> tracks = new ArrayList<Track>();
         State state = State.RUNNING;
         Outcome outcome;
         long finished;
-        Run(long start, long order) { this.start = start; acceptanceOrder = order; }
+        Run(long order, boolean legacyIdle) {
+            acceptanceOrder = order;
+            this.legacyIdle = legacyIdle;
+        }
     }
     private static final class Track {
         final Run run;
@@ -113,13 +122,43 @@ public final class ActionEngine implements AutoCloseable {
             this.run = run; this.definition = definition; logicalEnd = end;
         }
     }
+    private static final class Idle {
+        final LegacyIdleDefinition definition;
+        int index;
+        Event next;
+        Idle(LegacyIdleDefinition definition) { this.definition = definition; }
+    }
     private static final class Event {
         final Track track;
-        final ScheduledStep step; // null = COMPLETE_TRACK
+        final ScheduledStep step;
+        final Idle idle;
         final long order;
         long due;
+
         Event(Track track, ScheduledStep step, long due, long order) {
-            this.track = track; this.step = step; this.due = due; this.order = order;
+            this(track, step, null, due, order);
+        }
+        Event(Idle idle, long due, long order) {
+            this(null, null, idle, due, order);
+        }
+        private Event(Track track, ScheduledStep step, Idle idle, long due, long order) {
+            this.track = track; this.step = step; this.idle = idle; this.due = due; this.order = order;
+        }
+    }
+    private static final class Admission {
+        final Set<Track> cancelledIdle;
+        final Set<Track> replaced;
+        final Event discardedCycle;
+        final Run run;
+        final List<Event> events;
+        long maxOffset;
+
+        Admission(Set<Track> cancelledIdle, Set<Track> replaced, Event discardedCycle, Run run, int added) {
+            this.cancelledIdle = cancelledIdle;
+            this.replaced = replaced;
+            this.discardedCycle = discardedCycle;
+            this.run = run;
+            events = new ArrayList<Event>(added);
         }
     }
     /** Deliberately exposes only Future: completion cannot run arbitrary callbacks
@@ -209,6 +248,7 @@ public final class ActionEngine implements AutoCloseable {
     private long eventOrder;
     private long acceptanceOrder;
     private UUID latestLegacyMotionId;
+    private Idle idle;
     private boolean preferRequest;
 
     public ActionEngine(MotionBackend backend, MonotonicClock clock) {
@@ -250,22 +290,135 @@ public final class ActionEngine implements AutoCloseable {
             return rejected;
         }
         return enqueue(new Request<T>() {
-            @Override T execute() { return accept(definition, legacyMotion, this, receipt); }
+            @Override T execute() {
+                return accept(prepareAdmission(definition, null, false), legacyMotion, this, receipt);
+            }
         });
     }
     public Future<Boolean> cancel(final UUID actionId) {
         Objects.requireNonNull(actionId, "actionId");
         return enqueue(new Request<Boolean>() {
             @Override Boolean execute() {
+                return cancelRun(actionId, this);
+            }
+        });
+    }
+    public Future<Boolean> stopLegacyMotion() {
+        return enqueue(new Request<Boolean>() {
+            @Override Boolean execute() { return cancelRun(latestLegacyMotionId, this); }
+        });
+    }
+    private boolean cancelRun(UUID actionId, Request<Boolean> request) {
+        synchronized (gate) {
+            requireAccepting("cancel");
+            Run run = active.get(actionId);
+            if (run != null) retire(run.tracks, TrackState.CANCELLED, "cancel", now());
+            boolean changed = run != null;
+            request.commit(changed);
+            return changed;
+        }
+    }
+
+    public Future<Void> stopLegacyPose(ChannelCatalog catalog) {
+        Objects.requireNonNull(catalog, "catalog");
+        return enqueue(new Request<Void>() {
+            @Override Void execute() {
                 synchronized (gate) {
-                    if (!accepting) throw error(Code.ENGINE_UNAVAILABLE, "Engine stopped before cancel");
-                    Run run = active.get(actionId);
-                    boolean changed = run != null;
-                    if (changed) {
-                        for (Track track : run.tracks) if (valid(track)) end(track, TrackState.CANCELLED, "cancel");
-                        aggregate(run, false);
+                    requireAccepting("stop_pose cancellation");
+                    List<Track> servos = new ArrayList<Track>();
+                    for (Run run : active.values()) {
+                        for (Track track : run.tracks) {
+                            if (track.definition.getChannel().getKind() == ChannelId.Kind.SERVO && valid(track)) {
+                                servos.add(track);
+                            }
+                        }
                     }
-                    commit(changed); // State and immutable result commit together.
+                    retire(servos, TrackState.CANCELLED, "stop_pose", now());
+                }
+                holdLegacyServos(catalog, this);
+                return null;
+            }
+        });
+    }
+    private void holdLegacyServos(ChannelCatalog catalog, Request<Void> request) {
+        Map<ChannelId, Short> axes = readCompleteAxes(catalog, "stop_pose");
+        List<ChannelId> sent = new ArrayList<ChannelId>(axes.size());
+        for (Map.Entry<ChannelId, Short> axis : axes.entrySet()) {
+            ChannelId channel = axis.getKey();
+            try {
+                permitBackend("stop_pose hold");
+                try { backend.send(channel, axis.getValue(), 100); }
+                catch (Exception ex) {
+                    throw error(Code.INTERNAL_ERROR, "Hold send failed: " + ex);
+                }
+            } catch (EngineException ex) {
+                audit(Level.WARNING, "stop_pose hold aborted sent=" + sent + " axis=" + channel + " error=" + ex);
+                throw ex;
+            }
+            sent.add(channel);
+        }
+        long completedAt = now();
+        synchronized (gate) {
+            requireAccepting("stop_pose result");
+            request.commit(null);
+        }
+        audit(Level.FINE, "stop_pose holds sent=" + sent + " actual=" + completedAt);
+    }
+
+    public Future<JSONObject> readLegacyAxes(ChannelCatalog catalog) {
+        Objects.requireNonNull(catalog, "catalog");
+        return enqueue(new Request<JSONObject>() {
+            @Override JSONObject execute() {
+                return catalog.toLegacyAxesJson(readCompleteAxes(catalog, "read_axes"));
+            }
+        });
+    }
+    private Map<ChannelId, Short> readCompleteAxes(ChannelCatalog catalog, String command) {
+        try { permitBackend(command + " read"); }
+        catch (EngineException ex) {
+            audit(Level.WARNING, command + " axis read aborted: " + ex);
+            throw ex;
+        }
+        try { return catalog.completeServoAxes(backend.readAxes()); }
+        catch (Exception ex) {
+            audit(Level.WARNING, command + " axis read failed: " + ex);
+            throw error(Code.INTERNAL_ERROR, "Axis read failed: " + ex);
+        }
+    }
+    private void permitBackend(String operation) {
+        // Observe time outside gate, as for scheduled backend I/O.
+        now();
+        synchronized (gate) {
+            requireAccepting(operation + " permit");
+        }
+    }
+    private void requireAccepting(String operation) {
+        if (!accepting) throw error(Code.ENGINE_UNAVAILABLE, "Engine stopped before " + operation);
+    }
+
+    public Future<Accepted> startLegacyIdle(LegacyIdleDefinition definition) {
+        Objects.requireNonNull(definition, "definition");
+        return enqueue(new Request<Accepted>() {
+            @Override Accepted execute() {
+                Idle next = new Idle(definition);
+                return accept(prepareAdmission(definition.pose(0), next, true), false, this, Function.identity());
+            }
+        });
+    }
+    public Future<Boolean> stopLegacyIdle() {
+        return enqueue(new Request<Boolean>() {
+            @Override Boolean execute() {
+                synchronized (gate) {
+                    requireAccepting("stop_idle_motion");
+                    Set<Track> cancelled = activeIdleTracks();
+                    boolean changed = idle != null || !cancelled.isEmpty();
+                    long time = now();
+                    if (idle != null) {
+                        events.remove(idle.next);
+                        idle = null;
+                    }
+                    retire(cancelled, TrackState.CANCELLED, "stop_idle_motion", time);
+                    commit(changed);
                     return changed;
                 }
             }
@@ -274,12 +427,7 @@ public final class ActionEngine implements AutoCloseable {
     public Future<Map<ChannelId, Short>> readAxes() {
         return enqueue(new Request<Map<ChannelId, Short>>() {
             @Override Map<ChannelId, Short> execute() {
-                // Observe time outside gate: an instrumented clock cannot hold up close.
-                now();
-                synchronized (gate) {
-                    if (!accepting) throw error(Code.ENGINE_UNAVAILABLE, "Engine stopped before read permit");
-                    // Read permit commits here. No gate is held during backend I/O.
-                }
+                permitBackend("read");
                 try { return Collections.unmodifiableMap(new LinkedHashMap<ChannelId, Short>(backend.readAxes())); }
                 catch (Exception ex) { throw error(Code.INTERNAL_ERROR, "Axis read failed: " + ex); }
             }
@@ -327,82 +475,158 @@ public final class ActionEngine implements AutoCloseable {
     private static long at(long start, long offsetMsec) {
         return Math.addExact(start, Math.multiplyExact(offsetMsec, NANOS_PER_MSEC));
     }
-    private <T> T accept(ActionDefinition definition, boolean legacyMotion, Request<T> request,
-            Function<Accepted, T> receipt) {
+    /** Prepare without changing ownership. A null plan means only capacity was exceeded. */
+    private Admission prepareAdmission(ActionDefinition definition, Idle cycle, boolean restart) {
+        Set<Track> cancelledIdle = restart ? activeIdleTracks() : Collections.<Track>emptySet();
+        Event discardedCycle = restart && idle != null ? idle.next : null;
         Set<Track> replaced = new LinkedHashSet<Track>();
         for (TrackDefinition track : definition.getTracks()) {
             Track old = channels.get(track.getChannel());
-            if (old != null) replaced.add(old);
+            if (old != null && !cancelledIdle.contains(old)) replaced.add(old);
         }
         long removed = 0;
-        for (Event event : events) if (replaced.contains(event.track)) removed++;
-        long added = (long) definition.getStepCount() + definition.getTracks().size();
-        if (added > MAX_EVENTS || events.size() - removed + added > MAX_EVENTS) {
-            throw error(Code.RESOURCE_LIMIT, "Event capacity exceeded");
-        }
-        // Build and check every event/time before touching old ownership.
-        long start = 0; // Prepare relative times; sample the clock only when committing.
-        long order;
-        try { order = Math.incrementExact(acceptanceOrder); }
-        catch (ArithmeticException ex) { throw error(Code.RESOURCE_LIMIT, "Acceptance order overflow"); }
-        Run run = new Run(start, order);
-        List<Event> prepared = new ArrayList<Event>((int) added);
-        long nextOrder = eventOrder;
-        long maxOffset = 0;
-        try {
-            for (TrackDefinition trackDefinition : definition.getTracks()) {
-                Track track = new Track(run, trackDefinition, at(start, trackDefinition.getLogicalEndOffsetMsec()));
-                run.tracks.add(track);
-                maxOffset = Math.max(maxOffset, track.logicalEnd);
-                for (ScheduledStep step : trackDefinition.getSteps()) {
-                    long due = at(start, step.getStartOffsetMsec());
-                    maxOffset = Math.max(maxOffset, at(0, step.getEndOffsetMsec()));
-                    // A late final dispatch may extend completion by almost D.
-                    maxOffset = Math.max(maxOffset, Math.addExact(due,
-                        Math.multiplyExact(2L * step.getDurationMsec(), NANOS_PER_MSEC)));
-                    nextOrder = Math.incrementExact(nextOrder);
-                    prepared.add(new Event(track, step, due, nextOrder));
-                }
-                nextOrder = Math.incrementExact(nextOrder);
-                track.completion = new Event(track, null, track.logicalEnd, nextOrder);
-                prepared.add(track.completion);
+        for (Event event : events) {
+            if (event == discardedCycle || replaced.contains(event.track) || cancelledIdle.contains(event.track)) {
+                removed++;
             }
-        } catch (ArithmeticException ex) { throw error(Code.RESOURCE_LIMIT, "Schedule time/order overflow"); }
+        }
+        long added = (long) definition.getStepCount() + definition.getTracks().size() + (cycle == null ? 0 : 1);
+        if (events.size() - removed + added > MAX_EVENTS) return null;
+
+        try {
+            Run run = new Run(Math.incrementExact(acceptanceOrder), cycle != null);
+            Admission plan = new Admission(cancelledIdle, replaced, discardedCycle, run, (int) added);
+            long order = eventOrder;
+            for (TrackDefinition trackDefinition : definition.getTracks()) {
+                Track track = new Track(run, trackDefinition, at(0, trackDefinition.getLogicalEndOffsetMsec()));
+                run.tracks.add(track);
+                plan.maxOffset = Math.max(plan.maxOffset, track.logicalEnd);
+                for (ScheduledStep step : trackDefinition.getSteps()) {
+                    long due = at(0, step.getStartOffsetMsec());
+                    // A late dispatch may extend completion by almost its duration.
+                    plan.maxOffset = Math.max(plan.maxOffset, at(due, 2L * step.getDurationMsec()));
+                    order = Math.incrementExact(order);
+                    plan.events.add(new Event(track, step, due, order));
+                }
+                order = Math.incrementExact(order);
+                track.completion = new Event(track, null, track.logicalEnd, order);
+                plan.events.add(track.completion);
+            }
+            if (cycle != null) {
+                long due = at(0, cycle.definition.periodMsec);
+                plan.maxOffset = Math.max(plan.maxOffset, due);
+                plan.events.add(new Event(cycle, due, Math.incrementExact(order)));
+            }
+            return plan;
+        } catch (ArithmeticException ex) {
+            throw error(Code.RESOURCE_LIMIT, "Schedule time/order overflow");
+        }
+    }
+
+    private <T> T accept(Admission plan, boolean legacyMotion, Request<T> request, Function<Accepted, T> receipt) {
+        if (plan == null) throw error(Code.RESOURCE_LIMIT, "Event capacity exceeded");
+        Run run = plan.run;
         T result;
         synchronized (gate) {
-            if (!accepting) throw error(Code.ENGINE_UNAVAILABLE, "Engine stopped before commit");
-            start = now();
-            if (maxOffset > Long.MAX_VALUE - start) throw error(Code.RESOURCE_LIMIT, "Absolute schedule overflow");
-            result = receipt.apply(new Accepted(run.id, start, order));
-            // Acceptance linearization: timestamp plus the complete ownership update.
-            // No other request/event/backend operation can observe the transaction.
+            requireAccepting("commit");
+            long start = now();
+            if (plan.maxOffset > Long.MAX_VALUE - start) throw error(Code.RESOURCE_LIMIT, "Absolute schedule overflow");
+            result = receipt.apply(new Accepted(run.id, start, run.acceptanceOrder));
+            // The Action, displaced ownership, successor cycle and receipt commit as one.
             run.start = start;
             for (Track track : run.tracks) track.logicalEnd += start;
-            for (Event event : prepared) event.due += start;
-            Set<Run> affected = new LinkedHashSet<Run>();
-            for (Track old : replaced) { end(old, TrackState.REPLACED, "replacement=" + run.id); affected.add(old.run); }
-            for (Run old : affected) aggregate(old, false);
+            for (Event event : plan.events) event.due += start;
+            if (plan.discardedCycle != null) events.remove(plan.discardedCycle);
+            retire(plan.cancelledIdle, TrackState.CANCELLED, "idle restart", start);
+            retire(plan.replaced, TrackState.REPLACED, "replacement=" + run.id, start);
             for (Track track : run.tracks) channels.put(track.definition.getChannel(), track);
             active.put(run.id, run);
-            events.addAll(prepared);
-            eventOrder = nextOrder;
-            acceptanceOrder = order;
+            events.addAll(plan.events);
+            Event last = plan.events.get(plan.events.size() - 1);
+            eventOrder = last.order;
+            if (last.idle != null) {
+                idle = last.idle;
+                idle.next = last;
+                idle.index = 1 - idle.index;
+            }
+            acceptanceOrder = run.acceptanceOrder;
             if (legacyMotion) latestLegacyMotionId = run.id;
-            request.commit(result);
+            if (request != null) request.commit(result);
         }
-        audit(Level.FINE, "accepted action=" + run.id + " start=" + start + " order=" + order);
+        audit(Level.FINE, "accepted action=" + run.id + " start=" + run.start + " order=" + run.acceptanceOrder);
         return result;
+    }
+
+    private Set<Track> activeIdleTracks() {
+        Set<Track> tracks = new LinkedHashSet<Track>();
+        for (Run run : active.values()) {
+            if (!run.legacyIdle) continue;
+            for (Track track : run.tracks) if (valid(track)) tracks.add(track);
+        }
+        return tracks;
+    }
+
+    private void retire(Iterable<Track> tracks, TrackState state, String reason, long time) {
+        Set<Run> affected = new LinkedHashSet<Run>();
+        for (Track track : tracks) {
+            if (valid(track)) {
+                end(track, state, reason, time);
+                affected.add(track.run);
+            }
+        }
+        for (Run run : affected) aggregate(run, false, time);
+    }
+
+    private void dispatchIdle(Event event) {
+        Idle cycle = event.idle;
+        if (idle != cycle || cycle.next != event) return;
+        long selectedAt = now();
+        try {
+            Admission plan = prepareAdmission(cycle.definition.pose(cycle.index), cycle, false);
+            if (plan != null) {
+                accept(plan, false, null, Function.identity());
+                return;
+            }
+            synchronized (gate) {
+                if (!accepting) return;
+                // The worker removed this cycle event and has not run another operation.
+                // Reuse its slot, preserving ownership and the pending pose index.
+                try {
+                    cycle.next = new Event(cycle, at(now(), cycle.definition.periodMsec),
+                        Math.incrementExact(eventOrder));
+                } catch (ArithmeticException ex) {
+                    throw error(Code.RESOURCE_LIMIT, "Idle retry time/order overflow");
+                }
+                events.add(cycle.next);
+                eventOrder = cycle.next.order;
+            }
+            audit(Level.WARNING, "idle deferred by event capacity at=" + selectedAt + " pose=" + cycle.index);
+        } catch (EngineException ex) {
+            if (ex.getCode() == Code.ENGINE_UNAVAILABLE) return;
+            if (ex.getCode() != Code.RESOURCE_LIMIT) throw ex;
+            synchronized (gate) {
+                if (!accepting) return;
+                idle = null;
+            }
+            audit(Level.WARNING, "idle generation stopped at=" + selectedAt + " error=" + ex);
+        }
     }
     private boolean valid(Track track) {
         return track.state == TrackState.ACTIVE && channels.get(track.definition.getChannel()) == track;
     }
     private void dispatch(Event event) {
+        if (event.idle != null) {
+            dispatchIdle(event);
+            return;
+        }
         Track track = event.track;
         if (event.step == null) {
             synchronized (gate) {
                 if (!accepting || !valid(track)) return;
                 if (track.sent == track.definition.getSteps().size()) {
-                    end(track, TrackState.COMPLETED, "logical/interpolation end"); aggregate(track.run, false);
+                    long time = now();
+                    end(track, TrackState.COMPLETED, "logical/interpolation end", time);
+                    aggregate(track.run, false, time);
                 }
             }
             return;
@@ -435,21 +659,24 @@ public final class ActionEngine implements AutoCloseable {
             }
         } catch (Exception ex) { fail(track, "backend/dispatch failure actual=" + actual + " error=" + ex); }
     }
-    private void end(Track track, TrackState state, String reason) {
+    private void end(Track track, TrackState state, String reason, long time) {
         if (!valid(track)) return;
         track.state = state;
         channels.remove(track.definition.getChannel());
         events.removeIf(event -> event.track == track);
         audit(Level.FINE, "track action=" + track.run.id + " channel=" + track.definition.getChannel()
-            + " generation=" + track.completion.order + " actual=" + now() + " state=" + state + " reason=" + reason);
+            + " generation=" + track.completion.order + " actual=" + time + " state=" + state + " reason=" + reason);
     }
     private void fail(Track track, String reason) {
         audit(Level.WARNING, "action=" + track.run.id + " channel=" + track.definition.getChannel() + " " + reason);
-        end(track, TrackState.FAILED, reason);
-        for (Track sibling : track.run.tracks) if (valid(sibling)) end(sibling, TrackState.CANCELLED, "action_failure");
-        aggregate(track.run, true);
+        long time = now();
+        end(track, TrackState.FAILED, reason, time);
+        for (Track sibling : track.run.tracks) {
+            if (valid(sibling)) end(sibling, TrackState.CANCELLED, "action_failure", time);
+        }
+        aggregate(track.run, true, time);
     }
-    private void aggregate(Run run, boolean failed) {
+    private void aggregate(Run run, boolean failed, long time) {
         if (run.state == State.FINISHED) return;
         int complete = 0;
         for (Track track : run.tracks) {
@@ -459,7 +686,7 @@ public final class ActionEngine implements AutoCloseable {
         run.state = State.FINISHED;
         run.outcome = failed ? Outcome.FAILED : complete == run.tracks.size() ? Outcome.COMPLETED
             : complete > 0 ? Outcome.PARTIALLY_COMPLETED : Outcome.INTERRUPTED;
-        run.finished = now();
+        run.finished = time;
         active.remove(run.id);
         history.put(run.id, run);
         prune(run.finished);
@@ -477,7 +704,7 @@ public final class ActionEngine implements AutoCloseable {
         if (history.isEmpty()) return Long.MAX_VALUE;
         return HISTORY_NANOS - (time - history.values().iterator().next().finished);
     }
-    private Snapshot view() { return new Snapshot(now(), events, active, history, latestLegacyMotionId); }
+    private Snapshot view() { return new Snapshot(now(), events, active, history, latestLegacyMotionId, idle); }
     private <T> void execute(Request<T> request) {
         try {
             synchronized (gate) {
@@ -525,10 +752,11 @@ public final class ActionEngine implements AutoCloseable {
         finally {
             synchronized (gate) { accepting = false; failWaiters(); }
             try {
+                long time = now();
                 for (Run run : new ArrayList<Run>(active.values())) {
-                    for (Track track : run.tracks) if (valid(track)) end(track, TrackState.CANCELLED, "engine_stop");
-                    aggregate(run, false);
+                    retire(run.tracks, TrackState.CANCELLED, "engine_stop", time);
                 }
+                idle = null;
                 events.clear(); channels.clear();
                 Snapshot finalView = view();
                 clockRegistration.close();

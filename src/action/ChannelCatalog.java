@@ -1,6 +1,8 @@
 package action;
 
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -70,11 +72,7 @@ public final class ChannelCatalog {
         for (int id = 0; id <= 255; id++) candidates.put((byte) id, (short) 0);
         JSONObject names;
         if (kind == ChannelId.Kind.SERVO) {
-            switch (robotType) {
-            case SOTA: names = ServoConverter_Sota.mapToJson(candidates); break;
-            case COMMU: names = ServoConverter_CommU.mapToJson(candidates); break;
-            default: names = ServoConverter_Dog.mapToJson(candidates); break;
-            }
+            names = servoJson(candidates);
         } else {
             switch (robotType) {
             case SOTA: names = LedConverter_Sota.mapToJson(candidates); break;
@@ -118,6 +116,38 @@ public final class ChannelCatalog {
         return convert(channel.id.getKind(), new JSONObject().put(channel.name, value))
             .get((byte) channel.id.getId());
     }
+    /** Take a stable, ID-sorted snapshot and require the exact servo inventory. */
+    Map<ChannelId, Short> completeServoAxes(Map<ChannelId, Short> raw) {
+        if (raw == null) throw new IllegalArgumentException("Missing axis map");
+        Map<ChannelId, Short> snapshot = new HashMap<ChannelId, Short>(raw);
+        if (snapshot.size() != servos.size()) throw new IllegalArgumentException("Wrong axis count");
+        Map<ChannelId, Short> ordered = new TreeMap<ChannelId, Short>(Comparator.comparingInt(ChannelId::getId));
+        for (Channel servo : servos.values()) {
+            Short value = snapshot.get(servo.id);
+            if (value == null) throw new IllegalArgumentException("Missing value for " + servo.id);
+            ordered.put(servo.id, value);
+        }
+        return ordered;
+    }
+
+    JSONObject toLegacyAxesJson(Map<ChannelId, Short> completeAxes) {
+        Map<Byte, Short> byId = new LinkedHashMap<Byte, Short>();
+        for (Map.Entry<ChannelId, Short> axis : completeAxes.entrySet()) {
+            byId.put((byte) axis.getKey().getId(), axis.getValue());
+        }
+        return servoJson(byId);
+    }
+
+    private JSONObject servoJson(Map<Byte, Short> byId) {
+        switch (robotType) {
+        case SOTA: return ServoConverter_Sota.mapToJson(byId);
+        case COMMU: return ServoConverter_CommU.mapToJson(byId);
+        default: return ServoConverter_Dog.mapToJson(byId);
+        }
+    }
+
+    RobotType robotType() { return robotType; }
+
     private Map<Byte, Short> convert(ChannelId.Kind kind, JSONObject json) {
         if (kind == ChannelId.Kind.SERVO) {
             switch (robotType) {

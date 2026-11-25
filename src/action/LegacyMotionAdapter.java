@@ -51,6 +51,45 @@ public final class LegacyMotionAdapter {
         }
     }
 
+    public LegacyIdleDefinition parseIdle(String json) {
+        LegacyTokener input = input(json);
+        try {
+            JSONObject options = new JSONObject(input);
+            input.requireEnd();
+            double speed = options.has("Speed") ? options.getDouble("Speed") : 1.0;
+            double travel = 1000.0 / speed;
+            if (!Double.isFinite(speed) || speed <= 0 || travel < 1 || travel > Integer.MAX_VALUE) {
+                throw invalid("Speed must produce a move in 1..Integer.MAX_VALUE milliseconds");
+            }
+            int moveMsec = (int) travel;
+            int pause = options.has("Pause") ? checkedInt(options.get("Pause"), "Pause", false, input) : 1000;
+            return new LegacyIdleDefinition(idlePose(0, moveMsec, input), idlePose(1, moveMsec, input),
+                Math.addExact((long) moveMsec, pause));
+        } catch (JSONException ex) {
+            throw invalid(ex.getMessage());
+        }
+    }
+
+    private ActionDefinition idlePose(int index, int msec, LegacyTokener input) {
+        boolean first = index == 0;
+        JSONObject axes = new JSONObject();
+        switch (catalog.robotType()) {
+        case SOTA:
+            axes.put("R_SHOU", first ? 80 : 100).put("R_ELBO", first ? 15 : 5)
+                .put("L_ELBO", first ? -15 : -5).put("L_SHOU", first ? -80 : -100);
+            break;
+        case COMMU:
+            axes.put("R_SHOU_R", first ? 0 : 10).put("L_SHOU_R", first ? 0 : -10);
+            break;
+        case DOG:
+            axes.put("R_ELBO", first ? 60 : 50).put("L_ELBO", first ? -60 : -50);
+            break;
+        default: throw new AssertionError(catalog.robotType());
+        }
+        JSONObject pose = new JSONObject().put("Msec", msec).put("ServoMap", axes);
+        return convert(new JSONArray().put(pose), input).get();
+    }
+
     private static LegacyTokener input(String json) {
         if (json == null) throw invalid("Missing legacy JSON");
         return new LegacyTokener(json);
