@@ -49,6 +49,7 @@ final class VstonePublicApi implements VstoneMotionBackend.Api {
         return motion.play(pose, msec, key);
     }
 
+    @Override public Byte[] defaultIds() { return motion.getDefaultIDs(); }
     @Override public Short[] readPositions() { return motion.getReadpos(); }
     @Override public void awaitInitialMotion(int msec) throws InterruptedException { Thread.sleep(msec); }
 }

@@ -1,0 +1,115 @@
+{
+  "version": "action-v2-candidate-1",
+  "warnings": 47,
+  "dependencies": {
+    "core-2.2.jar": "c6963b3ddc11b8a1ff4ebf65e93314cc6af341685f70c98c752094fa59bef492",
+    "gson-2.8.5.jar": "233a0149fc365c9f6edbd683cfe266b19bdc773be98eabdaf6b3c924b48e7d81",
+    "javase-2.2.jar": "cc32f41b3fcff840bcdd08f14d24e7c170e382bd5c5a81a072ac075e66cc8426",
+    "jna-4.1.0.jar": "1aa37e9ea6baa0ee152d89509f758f0847eac66ec179b955cafe0919e540a92e",
+    "json-20180813.jar": "518080049ba83181914419d11a25d9bc9833a2d729b6a6e7469fa52851356da8",
+    "sotalib.jar": "7c3b45f42139a651e2c5d021c18ebf217cdb9be5af25569e910221d88d71bffa"
+  },
+  "native": {
+    "needed": [
+      "libasound.so.2",
+      "libc.so.6",
+      "libdl.so.2"
+    ],
+    "symbols": [
+      "Java_utils_AlsaPcm_nativeClose",
+      "Java_utils_AlsaPcm_nativeDrain",
+      "Java_utils_AlsaPcm_nativeDrop",
+      "Java_utils_AlsaPcm_nativeGetBufferFrames",
+      "Java_utils_AlsaPcm_nativeGetPeriodFrames",
+      "Java_utils_AlsaPcm_nativeOpen",
+      "Java_utils_AlsaPcm_nativeWrite"
+    ]
+  },
+  "suites": [
+    {
+      "name": "action.ActionParserTest",
+      "summary": "ALL ACTION TESTS PASSED (9 groups, 17508 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.ActionEngineTest",
+      "summary": "ALL ENGINE TESTS PASSED (28 groups, 2398 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.ActionEngineShutdownTest",
+      "summary": "ALL SHUTDOWN TESTS PASSED (14 groups, 86 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.LegacyMotionAdapterTest",
+      "summary": "ALL LEGACY ADAPTER TESTS PASSED (8 groups, 1435 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.LegacyMotionEngineTest",
+      "summary": "ALL LEGACY ENGINE TESTS PASSED (9 groups, 183 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.LegacyStopEngineTest",
+      "summary": "ALL LEGACY STOP ENGINE TESTS PASSED (13 groups, 404 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.LegacyIdleEngineTest",
+      "summary": "ALL LEGACY IDLE ENGINE TESTS PASSED (12 groups, 644 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.LegacyIdleDefinitionTest",
+      "summary": "ALL LEGACY IDLE DEFINITION TESTS PASSED (4 groups, 160 checks)",
+      "pure": true
+    },
+    {
+      "name": "action.VstoneMotionBackendTest",
+      "summary": "ALL VSTONE FAKE TESTS PASSED (15 groups, 459 checks)",
+      "pure": false
+    },
+    {
+      "name": "main.LegacyTcpIntegrationTest",
+      "summary": "ALL LEGACY TCP INTEGRATION TESTS PASSED (7 groups, 350 checks)",
+      "pure": false
+    },
+    {
+      "name": "main.ApplicationRuntimeTest",
+      "summary": "ALL APPLICATION RUNTIME TESTS PASSED (13 groups, 176 checks)",
+      "pure": false
+    },
+    {
+      "name": "main.ActionTcpProtocolTest",
+      "summary": "ALL ACTION TCP PROTOCOL TESTS PASSED (9 groups, 648 checks)",
+      "pure": false
+    },
+    {
+      "name": "main.ActionTcpConcurrencyTest",
+      "summary": "ALL ACTION TCP CONCURRENCY TESTS PASSED (7 groups, 159 checks)",
+      "pure": false
+    },
+    {
+      "name": "utils.StreamingAudioPlayerTest",
+      "summary": "ALL TESTS PASSED (14)",
+      "pure": false
+    },
+    {
+      "name": "main.AudioStreamingProtocolTest",
+      "summary": "ALL TESTS PASSED (16)",
+      "pure": false
+    },
+    {
+      "name": "main.OperatorStopTest",
+      "summary": "ALL OPERATOR CONSOLE TESTS PASSED (13 groups, 58 checks)",
+      "pure": false
+    },
+    {
+      "name": "action.VstoneLifecycleEvidenceTest",
+      "summary": "ALL VSTONE EVIDENCE TESTS PASSED (5 groups, 159 checks)",
+      "pure": false
+    }
+  ]
+}

@@ -20,6 +20,7 @@ public final class VstoneMotionBackend implements MotionBackend {
         boolean connect() throws Exception;
         boolean initialize() throws Exception;
         void servoOn() throws Exception;
+        default Byte[] defaultIds() throws Exception { throw new IOException("Axis ID diagnostic unavailable"); }
         void enableLipSync() throws Exception;
         boolean lock(String key, Kind kind, Byte[] ids) throws Exception;
         void unlock(String key, Kind kind, Byte[] ids) throws Exception;
@@ -32,6 +33,7 @@ public final class VstoneMotionBackend implements MotionBackend {
 
     private final RobotType type;
     private final Api api;
+    private final VstoneLifecycleEvidence evidence;
     private final Map<ChannelId, String> keys;
     private final List<ChannelId> axes = new ArrayList<ChannelId>();
     private final Map<ChannelId, Short> initialLeds = new LinkedHashMap<ChannelId, Short>();
@@ -39,7 +41,10 @@ public final class VstoneMotionBackend implements MotionBackend {
     private volatile State state = State.NEW;
     private IOException shutdownFailure;
 
-    VstoneMotionBackend(RobotType type, Api api) {
+    VstoneMotionBackend(RobotType type, Api api) { this(type, api, null); }
+
+    VstoneMotionBackend(RobotType type, Api api, VstoneLifecycleEvidence evidence) {
+        this.evidence = evidence;
         this.type = Objects.requireNonNull(type, "type");
         this.api = Objects.requireNonNull(api, "api");
         ChannelCatalog catalog = new ChannelCatalog(type);
@@ -54,6 +59,7 @@ public final class VstoneMotionBackend implements MotionBackend {
             }
         }
         keys = Collections.unmodifiableMap(defined);
+        if (evidence != null) evidence.plan(keys);
 
         // AxisReader's positional mapping, also the order used by RobotSys for its initial poses.
         int[] axisIds;
@@ -94,14 +100,21 @@ public final class VstoneMotionBackend implements MotionBackend {
         try {
             if (!api.connect()) throw new IOException("VSTONE Connect returned false");
             if (!api.initialize()) throw new IOException("VSTONE InitRobot returned false for " + type);
+            if (evidence != null) compareAxisIds();
             api.servoOn();
             if (type == RobotType.COMMU) api.enableLipSync();
             for (Map.Entry<ChannelId, String> entry : keys.entrySet()) {
                 ChannelId channel = entry.getKey();
-                if (!api.lock(entry.getValue(), channel.getKind(), singletonId(channel))) {
-                    throw new IOException("VSTONE lock returned false for " + channel);
+                try {
+                    if (!api.lock(entry.getValue(), channel.getKind(), singletonId(channel))) {
+                        throw new IOException("VSTONE lock returned false for " + channel);
+                    }
+                } catch (Exception | Error ex) {
+                    if (evidence != null) evidence.acquire(channel, "FAILED_UNCONFIRMED");
+                    throw ex;
                 }
                 acquired.add(channel);
+                if (evidence != null) evidence.acquire(channel, "ACQUIRED");
             }
             for (ChannelId axis : axes) {
                 int id = axis.getId();
@@ -130,6 +143,31 @@ public final class VstoneMotionBackend implements MotionBackend {
         }
     }
 
+    private void compareAxisIds() throws Exception {
+        List<Integer> expected = new ArrayList<>();
+        for (ChannelId axis : axes) expected.add(axis.getId());
+        Byte[] returned;
+        try {
+            returned = api.defaultIds();
+        } catch (Exception | Error ex) {
+            evidence.axes(expected, null, "READ_FAILED");
+            throw ex;
+        }
+        List<Integer> actual = null;
+        if (returned != null) {
+            int count = Math.min(returned.length, expected.size());
+            actual = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                Byte id = returned[i];
+                actual.add(id == null ? null : Byte.toUnsignedInt(id));
+            }
+        }
+        boolean match = returned != null && returned.length == expected.size() && expected.equals(actual);
+        String result = match ? "MATCH" : returned == null ? "MISMATCH_NULL" : "MISMATCH_COUNT_OR_ORDER:" + returned.length;
+        evidence.axes(expected, actual, result);
+        if (!match) throw new IOException("VSTONE default servo ID order does not match catalog mapping");
+    }
+
     synchronized void finish() throws IOException {
         if (state == State.CLOSED) {
             if (shutdownFailure != null) throw shutdownFailure;
@@ -153,7 +191,9 @@ public final class VstoneMotionBackend implements MotionBackend {
             ChannelId channel = acquired.get(i);
             try {
                 api.unlock(keys.get(channel), channel.getKind(), singletonId(channel));
+                if (evidence != null) evidence.release(channel, "RETURNED");
             } catch (Exception | LinkageError ex) {
+                if (evidence != null) evidence.release(channel, "FAILED");
                 interrupted |= ex instanceof InterruptedException;
                 IOException attempt = new IOException("VSTONE unlock failed: " + channel + " (" + keys.get(channel) + ")", ex);
                 if (failure == null) failure = new IOException("One or more VSTONE locks could not be released");

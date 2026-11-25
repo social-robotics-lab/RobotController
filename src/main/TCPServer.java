@@ -133,7 +133,7 @@ public class TCPServer {
 	/** Runs on the application owner thread. The owner closes a published listener
 	 * on every exit, including failed bind and unexpected accept failure.
 	 */
-	void serve() throws IOException {
+	void serve(Runnable ready) throws IOException {
 		synchronized (gate) {
 			if (stopping) return;
 			if (serving) throw new IllegalStateException("TCP server already started");
@@ -156,6 +156,9 @@ public class TCPServer {
 			if (!isStopping() || !bound.isClosed()) throw ex;
 			return;
 		}
+		// A stop recorded during bind suppresses readiness. The observer runs outside gate.
+		if (isStopping()) return;
+		ready.run();
 		while (!isStopping()) {
 			Socket socket;
 			try { socket = bound.accept(); }

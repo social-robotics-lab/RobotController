@@ -1,0 +1,5 @@
+# Copy to System.properties in the isolated deployment only.
+# Sota, CommU, or Dog. P7 targets Sota only.
+ROBOT_TYPE=Sota
+# Example port. Confirm allocation and restrict network access before startup.
+PORT=22222

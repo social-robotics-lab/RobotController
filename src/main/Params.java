@@ -1,54 +1,50 @@
 package main;
 
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Properties;
 
 public class Params {
+    private static final Settings DEFAULT = Settings.load(Paths.get("System.properties"));
+    public static final String robotType = DEFAULT.robotType;
+    public static final int port = DEFAULT.port;
 
-	public static final String robotType;
-	public static final int port;
+    static final class Settings {
+        final String robotType;
+        final int port;
 
-	static {
-		Properties properties = loadProperties("System.properties");
-		// Robot type
-		robotType = properties.getProperty("ROBOT_TYPE");
-		checkNullProperties(robotType);
-		// Server port
-		final String strSpeechPort = properties.getProperty("PORT");
-		checkNullProperties(strSpeechPort);
-		checkIntProperties(strSpeechPort);
-		port = Integer.valueOf(strSpeechPort);
-	}
+        private Settings(String robotType, int port) {
+            this.robotType = robotType;
+            this.port = port;
+        }
 
-	private static Properties loadProperties(String path) {
-		Properties properties = new Properties();
-		File file = new File(path);
-		try (InputStream input = new FileInputStream(file)) {
-			properties.load(input);
-		} catch (IOException e) {
-			e.printStackTrace();
-			System.exit(0);
-		}
-		return properties;
-	}
+        static Settings load(Path path) {
+            Properties properties = new Properties();
+            try (InputStream input = Files.newInputStream(path)) {
+                properties.load(input);
+            } catch (IOException | IllegalArgumentException ex) {
+                throw new IllegalArgumentException("Could not read configuration: " + path, ex);
+            }
+            String robotType = required(properties, "ROBOT_TYPE");
+            ApplicationRuntime.robotType(robotType);
+            String textPort = required(properties, "PORT");
+            int port;
+            try {
+                port = Integer.parseInt(textPort);
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("PORT must be an integer", ex);
+            }
+            if (port < 0 || port > 65535) throw new IllegalArgumentException("PORT is outside the TCP port range");
+            return new Settings(robotType, port);
+        }
 
-	private static void checkNullProperties(String s) {
-		if (s == null) {
-			System.err.println("System.properties has no ["+ s +"].");
-			System.exit(0);
-		}
-	}
-
-	private static void checkIntProperties(String s) {
-		try {
-			Integer.parseInt(s);
-		} catch (NumberFormatException e) {
-			e.printStackTrace();
-			System.exit(0);
-		}
-	}
-
+        private static String required(Properties properties, String name) {
+            String value = properties.getProperty(name);
+            if (value == null) throw new IllegalArgumentException("Missing configuration key: " + name);
+            return value;
+        }
+    }
 }

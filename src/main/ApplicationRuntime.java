@@ -49,7 +49,9 @@ final class ApplicationRuntime {
     }
 
     /** The run thread owns startup, the accept loop, and final shutdown reporting. */
-    void run() throws Exception {
+    void run() throws Exception { run(() -> {}); }
+
+    void run(Runnable ready) throws Exception {
         synchronized (gate) {
             if (started) throw new IllegalStateException("Application already started");
             started = true;
@@ -65,7 +67,7 @@ final class ApplicationRuntime {
                     server = Objects.requireNonNull(
                         transportFactory.create(port, lifecycle.engine(), new ChannelCatalog(type)), "transport");
                     publish(new Shutdown(lifecycle, server));
-                    server.serve();
+                    server.serve(ready);
                 }
             }
         } catch (Throwable ex) {

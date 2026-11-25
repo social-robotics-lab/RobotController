@@ -1,5 +1,7 @@
 # RobotController TCPサーバー ドキュメント
 
+> 旧版の歴史資料です。Action v2の現行仕様は [プロトコル](docs/action-v2-protocol.md) を参照してください。
+
 対象リポジトリ: `social-robotics-lab/RobotController`  
 作成日: 2026-06-13  
 対象: VSTONE社製ロボット Sota、CommU、くるみちゃん相当機体（実装上の設定名は `Dog`）をTCP経由で制御するためのJavaサーバー

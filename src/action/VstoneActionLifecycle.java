@@ -18,14 +18,24 @@ public final class VstoneActionLifecycle {
         this.engine = engine;
     }
 
-    /** Explicit production entry point. P3 does not wire it into the application. */
+    /** Explicit production entry point with optional operator evidence. */
     public static VstoneActionLifecycle start(RobotType type, MonotonicClock clock) throws Exception {
-        return start(type, clock, new VstonePublicApi(type));
+        return start(type, clock, (VstoneLifecycleEvidence) null);
+    }
+
+    public static VstoneActionLifecycle start(RobotType type, MonotonicClock clock, VstoneLifecycleEvidence evidence)
+            throws Exception {
+        return start(type, clock, new VstonePublicApi(type), evidence);
     }
 
     static VstoneActionLifecycle start(RobotType type, MonotonicClock clock, VstoneMotionBackend.Api api) throws Exception {
+        return start(type, clock, api, null);
+    }
+
+    static VstoneActionLifecycle start(RobotType type, MonotonicClock clock, VstoneMotionBackend.Api api,
+            VstoneLifecycleEvidence evidence) throws Exception {
         Objects.requireNonNull(clock, "clock");
-        VstoneMotionBackend backend = new VstoneMotionBackend(type, api);
+        VstoneMotionBackend backend = new VstoneMotionBackend(type, api, evidence);
         backend.initialize();
         try {
             return new VstoneActionLifecycle(backend, new ActionEngine(backend, clock));
